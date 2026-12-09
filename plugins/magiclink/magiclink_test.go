@@ -203,8 +203,11 @@ func TestDisableSignUpRejectsUnknownAddresses(t *testing.T) {
 		t.Fatalf("users = %d, want none created", n)
 	}
 
-	// An existing account still works.
-	env.SignUp("known@example.com", "password123")
+	// An existing account still works. It is verified, as pre-provisioned
+	// accounts are (admin create-user marks them so): an unverified one
+	// is refused, see TestPreRegisteredUnverifiedAccountIsNotHandedToTheInboxOwner.
+	known := env.SignUp("known@example.com", "password123")
+	env.MarkEmailVerified(known.ID)
 	env.SignOut()
 	token := requestLink(t, env, box, map[string]any{"email": "known@example.com"})
 	res, body = env.GET("/magic-link/verify?token=" + url.QueryEscape(token))
@@ -316,29 +319,85 @@ func TestUntrustedCallbackIsNotFollowed(t *testing.T) {
 	}
 }
 
-func TestExistingUnverifiedAddressBecomesVerified(t *testing.T) {
+// TestPreRegisteredUnverifiedAccountIsNotHandedToTheInboxOwner pins the
+// fix for the magic-link pre-hijack. An attacker registers the victim's
+// address with their own password (no verification is required by
+// default) and keeps the session. If the victim's later magic link
+// verified that account and signed them into it, everything the victim
+// stored would be visible to the attacker through the password and the
+// session they still hold.
+func TestPreRegisteredUnverifiedAccountIsNotHandedToTheInboxOwner(t *testing.T) {
 	env, box := newEnv(t)
-	user := env.SignUp("pending@example.com", "password123")
-	if user.EmailVerified {
-		t.Fatal("the fixture user should start out unverified")
+	attacker := env // stays signed in as the pre-registered account
+	planted := attacker.SignUp("victim@example.com", "attacker-pass-123")
+	if planted.EmailVerified {
+		t.Fatal("the planted account should start out unverified")
 	}
-	env.SignOut()
 
-	token := requestLink(t, env, box, map[string]any{"email": "pending@example.com"})
-	res, body := env.GET("/magic-link/verify?token=" + url.QueryEscape(token))
-	env.RequireStatus(res, body, http.StatusOK)
+	t.Run("JSON flow refuses and signs no one in", func(t *testing.T) {
+		victim := env.Client()
+		res, out := victim.POST("/sign-in/magic-link", map[string]any{"email": "victim@example.com"})
+		env.RequireStatus(res, out, http.StatusOK)
+		token := box.last(t).token
 
-	// The same account, now verified: a magic link must not fork a
-	// second user for an address that already exists.
-	if n := env.Count(storage.ModelUser); n != 1 {
-		t.Fatalf("users = %d, want 1", n)
-	}
-	reloaded, err := env.Auth.FindUserByID(context.Background(), user.ID)
+		res, body := victim.GET("/magic-link/verify?token=" + url.QueryEscape(token))
+		env.RequireErrorCode(res, body, http.StatusUnauthorized, "UNVERIFIED_ACCOUNT_EXISTS")
+		if victim.Signed() {
+			t.Fatal("the victim was signed into the attacker's account")
+		}
+	})
+
+	t.Run("redirect flow refuses with an error marker", func(t *testing.T) {
+		victim := env.Client()
+		res, out := victim.POST("/sign-in/magic-link", map[string]any{
+			"email": "victim@example.com", "callbackURL": "/dashboard",
+		})
+		env.RequireStatus(res, out, http.StatusOK)
+		token := box.last(t).token
+
+		res, _ = victim.GET("/magic-link/verify?token=" + url.QueryEscape(token) + "&callbackURL=/dashboard")
+		if res.StatusCode != http.StatusFound {
+			t.Fatalf("status = %d, want a redirect", res.StatusCode)
+		}
+		if got := res.Header.Get("Location"); !strings.Contains(got, "error=UNVERIFIED_ACCOUNT_EXISTS") {
+			t.Fatalf("Location = %q, want the refusal marker", got)
+		}
+		if victim.Signed() {
+			t.Fatal("the victim was signed into the attacker's account")
+		}
+	})
+
+	// The refusal must not leave the attacker better off: the account
+	// stays unverified, so a RequireEmailVerification deployment still
+	// refuses the attacker's password, and no second user was forked.
+	reloaded, err := env.Auth.FindUserByID(context.Background(), planted.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reloaded.EmailVerified {
-		t.Fatal("following the link did not verify the address")
+	if reloaded.EmailVerified {
+		t.Fatal("the magic link verified an account the clicker does not own")
+	}
+	if n := env.Count(storage.ModelUser); n != 1 {
+		t.Fatalf("users = %d, want 1", n)
+	}
+}
+
+// TestVerifiedExistingAccountStillSignsIn guards the other side of the
+// fix: refusing unverified accounts must not break returning users.
+func TestVerifiedExistingAccountStillSignsIn(t *testing.T) {
+	env, box := newEnv(t)
+	user := env.SignUp("owner@example.com", "password123")
+	env.MarkEmailVerified(user.ID)
+	env.SignOut()
+
+	token := requestLink(t, env, box, map[string]any{"email": "owner@example.com"})
+	res, body := env.GET("/magic-link/verify?token=" + url.QueryEscape(token))
+	env.RequireStatus(res, body, http.StatusOK)
+	if !env.Signed() {
+		t.Fatal("a verified account could not sign in with its magic link")
+	}
+	if n := env.Count(storage.ModelUser); n != 1 {
+		t.Fatalf("users = %d, want 1", n)
 	}
 }
 
