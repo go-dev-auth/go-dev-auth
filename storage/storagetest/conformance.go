@@ -99,6 +99,7 @@ func Run(t *testing.T, newAdapter Factory) {
 		{"Count", testCount},
 		{"ExpirySweep", testExpirySweep},
 		{"ConcurrentUniqueInsert", testConcurrentUniqueInsert},
+		{"StringEqualityIsExact", testStringEqualityIsExact},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,6 +144,51 @@ func testCreateAndFindOne(t *testing.T, s storage.Adapter) {
 	got, err = s.FindOne(ctx(), ModelThing, []storage.Where{storage.W("email", "a@example.com")})
 	if err != nil || got["id"] != "a" {
 		t.Fatalf("lookup by unique field: %v %v", got, err)
+	}
+}
+
+// testStringEqualityIsExact pins byte-exact string equality. MySQL's
+// default collation is accent- and case-insensitive, so a lookup for an
+// attacker-registered look-alike address ("alice@gmäil.com") returned the
+// real user's row and a magic link signed the attacker into it. Lookups
+// by email and by session token rely on equality meaning equality on
+// every backend.
+func testStringEqualityIsExact(t *testing.T, s storage.Adapter) {
+	mustCreate(t, s, map[string]any{"id": "alice", "email": "alice@gmail.com", "name": "alice"})
+	// Accent folding, case folding, and the trailing-space padding of
+	// PAD SPACE collations (MariaDB's and MySQL 5.7's defaults).
+	lookAlikes := []string{"alice@gmäil.com", "ALICE@GMAIL.COM", "alice@gmail.com "}
+	for _, v := range lookAlikes {
+		if _, err := s.FindOne(ctx(), ModelThing, []storage.Where{storage.W("email", v)}); !errors.Is(err, storage.ErrNotFound) {
+			t.Errorf("FindOne(email=%q) = %v, want ErrNotFound", v, err)
+		}
+		if n, err := s.Count(ctx(), ModelThing, []storage.Where{storage.W("email", v)}); err != nil || n != 0 {
+			t.Errorf("Count(email=%q) = %d, %v; want 0", v, n, err)
+		}
+		in := []storage.Where{{Field: "email", Operator: storage.OpIn, Value: []any{v}}}
+		if recs, err := s.FindMany(ctx(), ModelThing, in, nil); err != nil || len(recs) != 0 {
+			t.Errorf("FindMany(email IN [%q]) = %d records, %v; want 0", v, len(recs), err)
+		}
+		ne := []storage.Where{{Field: "email", Operator: storage.OpNe, Value: v}}
+		if n, err := s.Count(ctx(), ModelThing, ne); err != nil || n != 1 {
+			t.Errorf("Count(email <> %q) = %d, %v; want 1", v, n, err)
+		}
+		// Writes go through the same where clause: a look-alike must
+		// neither update nor delete the real record.
+		if _, err := s.Update(ctx(), ModelThing, []storage.Where{storage.W("email", v)},
+			map[string]any{"name": "hijacked"}); !errors.Is(err, storage.ErrNotFound) {
+			t.Errorf("Update(email=%q) = %v, want ErrNotFound", v, err)
+		}
+		if err := s.Delete(ctx(), ModelThing, []storage.Where{storage.W("email", v)}); err != nil {
+			t.Errorf("Delete(email=%q): %v", v, err)
+		}
+	}
+	got, err := s.FindOne(ctx(), ModelThing, []storage.Where{storage.W("email", "alice@gmail.com")})
+	if err != nil {
+		t.Fatalf("exact lookup no longer finds the record: %v", err)
+	}
+	if got["name"] != "alice" {
+		t.Fatalf("name = %v; a look-alike write reached the real record", got["name"])
 	}
 }
 

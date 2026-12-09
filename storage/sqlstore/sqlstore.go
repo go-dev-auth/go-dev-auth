@@ -332,6 +332,34 @@ func (a *Adapter) decode(f *storage.Field, v any) any {
 	}
 }
 
+// needsExactText reports whether equality on f must be forced to a byte
+// comparison. MySQL and MariaDB compare strings under the column's
+// collation, and the MySQL 8 default (utf8mb4_0900_ai_ci) is accent- and
+// case-insensitive: "alice@gmäil.com" equals "alice@gmail.com". Every
+// other backend compares exactly, and the library's lookups (user by
+// email, session by token) assume it — under the default collation a
+// magic link requested for an attacker-owned look-alike address signed
+// the attacker into the real account. Forcing it in the query rather
+// than in the schema also protects tables created before this fix.
+func (a *Adapter) needsExactText(f *storage.Field) bool {
+	if a.dialect.Name() != "mysql" {
+		return false
+	}
+	switch f.Type {
+	case storage.FieldBool, storage.FieldInt, storage.FieldTime:
+		return false
+	}
+	return true
+}
+
+// binaryOf casts a MySQL expression to a binary string, so comparing two
+// of them compares bytes and ignores collation. A connection whose
+// character set differs from the column's makes non-ASCII values compare
+// unequal — a refused match, which is the safe direction.
+func binaryOf(expr string) string {
+	return "CAST(" + expr + " AS BINARY)"
+}
+
 // buildWhere renders where clauses to SQL.
 func (a *Adapter) buildWhere(t *storage.Table, where []storage.Where, startIdx int) (string, []any, error) {
 	if len(where) == 0 {
@@ -359,6 +387,15 @@ func (a *Adapter) buildWhere(t *storage.Table, where []storage.Where, startIdx i
 			// three adapters would disagree.
 			if w.Value == nil {
 				expr = col + " IS NULL"
+			} else if a.needsExactText(f) {
+				// The plain comparison keeps the index usable; the
+				// byte comparison then discards rows the collation
+				// merely considers equal.
+				v := a.encode(f, w.Value)
+				expr = "(" + col + " = " + a.dialect.Placeholder(idx) +
+					" AND " + binaryOf(col) + " = " + binaryOf(a.dialect.Placeholder(idx+1)) + ")"
+				args = append(args, v, v)
+				idx += 2
 			} else {
 				expr = col + " = " + a.dialect.Placeholder(idx)
 				args = append(args, a.encode(f, w.Value))
@@ -367,6 +404,10 @@ func (a *Adapter) buildWhere(t *storage.Table, where []storage.Where, startIdx i
 		case storage.OpNe:
 			if w.Value == nil {
 				expr = col + " IS NOT NULL"
+			} else if a.needsExactText(f) {
+				expr = binaryOf(col) + " <> " + binaryOf(a.dialect.Placeholder(idx))
+				args = append(args, a.encode(f, w.Value))
+				idx++
 			} else {
 				expr = col + " <> " + a.dialect.Placeholder(idx)
 				args = append(args, a.encode(f, w.Value))
@@ -391,6 +432,17 @@ func (a *Adapter) buildWhere(t *storage.Table, where []storage.Where, startIdx i
 					idx++
 				}
 				expr = col + " IN (" + strings.Join(ph, ", ") + ")"
+				if a.needsExactText(f) {
+					// Same two-step match as equality: index lookup,
+					// then a byte filter over the same values.
+					exact := make([]string, len(vals))
+					for j, v := range vals {
+						exact[j] = binaryOf(a.dialect.Placeholder(idx))
+						args = append(args, a.encode(f, v))
+						idx++
+					}
+					expr = "(" + expr + " AND " + binaryOf(col) + " IN (" + strings.Join(exact, ", ") + "))"
+				}
 			}
 		case storage.OpContains, storage.OpStartsWith, storage.OpEndsWith:
 			// Substring matching is case-insensitive on every backend.

@@ -80,12 +80,23 @@ func (st *store) FindUserByID(ctx context.Context, id string) (*storage.User, er
 }
 
 func (st *store) FindUserByEmail(ctx context.Context, email string) (*storage.User, error) {
+	want := normalizeEmail(email)
 	rec, err := st.base.FindOne(ctx, storage.ModelUser,
-		[]storage.Where{storage.W("email", normalizeEmail(email))})
+		[]storage.Where{storage.W("email", want)})
 	if err != nil {
 		return nil, err
 	}
-	return storage.UserFromMap(rec), nil
+	user := storage.UserFromMap(rec)
+	// A backend that compares under a folding collation (MySQL's
+	// default, or a custom adapter) returns alice@gmail.com for a
+	// lookup of the attacker's alice@gmäil.com, and every caller —
+	// magic link, social linking, invitations — would then act on the
+	// wrong account. The bundled adapters already compare exactly; this
+	// keeps a third-party one from reopening the hole.
+	if user.Email != want {
+		return nil, storage.ErrNotFound
+	}
+	return user, nil
 }
 
 func (st *store) UpdateUser(ctx context.Context, id string, update map[string]any) (*storage.User, error) {
@@ -162,7 +173,14 @@ func (st *store) FindSessionByToken(ctx context.Context, token string) (*storage
 	if err != nil {
 		return nil, err
 	}
-	return storage.SessionFromMap(rec), nil
+	sess := storage.SessionFromMap(rec)
+	// Under a case-insensitive collation a token differing only in
+	// letter case would match, cutting the effective search space for
+	// a guessed token. Same reasoning as FindUserByEmail.
+	if sess.Token != token {
+		return nil, storage.ErrNotFound
+	}
+	return sess, nil
 }
 
 func (st *store) UpdateSession(ctx context.Context, token string, update map[string]any) (*storage.Session, error) {

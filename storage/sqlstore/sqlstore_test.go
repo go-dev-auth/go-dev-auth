@@ -475,6 +475,70 @@ func TestMySQLForeignKeysAreTableLevel(t *testing.T) {
 	}
 }
 
+// TestMySQLStringEqualityIsByteExact checks the SQL that closes the
+// look-alike email takeover: on MySQL every string comparison carries a
+// byte comparison, while numeric and other dialects' clauses are left
+// alone. The integration conformance suite proves the behaviour against
+// a real server; this pins the shape where no server is available.
+func TestMySQLStringEqualityIsByteExact(t *testing.T) {
+	schema := storage.CoreSchema()
+	table := schema.Tables[storage.ModelUser]
+	my := New(nil, MySQL, schema)
+
+	sql, args, err := my.buildWhere(table, []storage.Where{storage.W("email", "a@x.com")}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := " WHERE (`email` = ? AND CAST(`email` AS BINARY) = CAST(? AS BINARY))"; sql != want {
+		t.Errorf("eq sql = %q, want %q", sql, want)
+	}
+	if len(args) != 2 || args[0] != "a@x.com" || args[1] != "a@x.com" {
+		t.Errorf("eq args = %v", args)
+	}
+
+	sql, args, err = my.buildWhere(table, []storage.Where{
+		{Field: "email", Operator: storage.OpIn, Value: []string{"a", "b"}},
+	}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := " WHERE (`email` IN (?, ?) AND CAST(`email` AS BINARY) IN (CAST(? AS BINARY), CAST(? AS BINARY)))"; sql != want {
+		t.Errorf("in sql = %q, want %q", sql, want)
+	}
+	if len(args) != 4 {
+		t.Errorf("in args = %v", args)
+	}
+
+	sql, _, err = my.buildWhere(table, []storage.Where{
+		{Field: "email", Operator: storage.OpNe, Value: "a"},
+	}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sql, "CAST(`email` AS BINARY) <> CAST(? AS BINARY)") {
+		t.Errorf("ne sql = %q", sql)
+	}
+
+	// Booleans have no collation; the plain comparison stays.
+	sql, _, err = my.buildWhere(table, []storage.Where{storage.W("emailVerified", true)}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(sql, "BINARY") {
+		t.Errorf("bool clause got a byte comparison: %q", sql)
+	}
+
+	// Other dialects already compare exactly and must be untouched.
+	pg := New(nil, Postgres, schema)
+	sql, _, err = pg.buildWhere(table, []storage.Where{storage.W("email", "a@x.com")}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(sql, "BINARY") {
+		t.Errorf("postgres clause changed: %q", sql)
+	}
+}
+
 // Regression test for L15: a nil-valued equality must render "IS NULL",
 // not "col = NULL" (which never matches), so it agrees with the memory
 // and Mongo adapters.
