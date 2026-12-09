@@ -29,6 +29,25 @@ type Options struct {
 // tokenKind namespaces magic-link tokens in the verification table.
 const tokenKind = "magic-link"
 
+// errUnverifiedAccountExists refuses a link for an address that already
+// belongs to an account nobody has proven they own.
+var errUnverifiedAccountExists = godevauth.NewAPIError(http.StatusUnauthorized,
+	"UNVERIFIED_ACCOUNT_EXISTS",
+	"An account with this email already exists but its email was never verified. Sign in with your original method.")
+
+// withErrorCode marks a redirect target with the failure, so the page
+// the user lands on can say why instead of showing a bare form.
+func withErrorCode(to, code string) string {
+	u, err := url.Parse(to)
+	if err != nil {
+		return to
+	}
+	q := u.Query()
+	q.Set("error", code)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 // Plugin implements the magic link plugin.
 type Plugin struct {
 	opts Options
@@ -144,30 +163,26 @@ func (p *Plugin) handleVerify(c *godevauth.Ctx) error {
 		return godevauth.ErrInvalidToken
 	}
 	ctx := c.Context()
-	fail := func(payload *linkPayload) error {
+	fail := func(payload *linkPayload, apiErr *godevauth.APIError) error {
 		if payload != nil && payload.ErrorCallbackURL != "" {
 			if to, ok := p.auth.SafeRedirect(payload.ErrorCallbackURL); ok {
-				return c.Redirect(to)
+				return c.Redirect(withErrorCode(to, apiErr.Code))
 			}
 		}
 		if cb := c.Query("callbackURL"); cb != "" {
 			if to, ok := p.auth.SafeRedirect(cb); ok {
-				u, _ := url.Parse(to)
-				q := u.Query()
-				q.Set("error", "INVALID_TOKEN")
-				u.RawQuery = q.Encode()
-				return c.Redirect(u.String())
+				return c.Redirect(withErrorCode(to, apiErr.Code))
 			}
 		}
-		return godevauth.ErrInvalidToken
+		return apiErr
 	}
 	value, err := p.auth.ConsumeToken(ctx, tokenKind, token)
 	if err != nil {
-		return fail(nil)
+		return fail(nil, godevauth.ErrInvalidToken)
 	}
 	var payload linkPayload
 	if err := json.Unmarshal([]byte(value), &payload); err != nil {
-		return fail(nil)
+		return fail(nil, godevauth.ErrInvalidToken)
 	}
 
 	isNew := false
@@ -177,7 +192,7 @@ func (p *Plugin) handleVerify(c *godevauth.Ctx) error {
 			return err
 		}
 		if p.opts.DisableSignUp {
-			return fail(&payload)
+			return fail(&payload, godevauth.ErrInvalidToken)
 		}
 		user, err = p.auth.CreateUser(ctx, &storage.User{
 			// The link is proof of address control, not of the name the
@@ -195,10 +210,15 @@ func (p *Plugin) handleVerify(c *godevauth.Ctx) error {
 			Type: godevauth.EventSignUp, ActorID: user.ID, Email: user.Email, Method: p.ID(),
 		})
 	} else if !user.EmailVerified {
-		user, err = p.auth.UpdateUserRecord(ctx, user.ID, map[string]any{"emailVerified": true})
-		if err != nil {
-			return err
-		}
+		// The link proves control of the inbox, not ownership of this
+		// account. Anyone can register an address without verifying it
+		// (or re-point an unverified account at it via /change-email),
+		// leaving behind a password, sessions, passkeys or API keys.
+		// Verifying and signing in here would hand the inbox owner an
+		// account the attacker still holds keys to, and the attacker
+		// would then see everything the victim stores in it. The
+		// social path refuses the same case for the same reason.
+		return fail(&payload, errUnverifiedAccountExists)
 	}
 
 	// Route through SignInUser so sign-in guards (two-factor, bans)

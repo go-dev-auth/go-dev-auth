@@ -11,6 +11,47 @@ changes will require a major version.
 
 Nothing yet.
 
+## [0.3.2] - 2026-12-09
+
+Security release. Two account-takeover fixes; upgrading is recommended
+for every deployment that uses the magic-link plugin or MySQL/MariaDB.
+
+### Security
+- **`magiclink`: an emailed link no longer signs the inbox owner into
+  an account someone else pre-registered.** Anyone can create an
+  account for an address without verifying it (the default), or point
+  an unverified account at it with `/change-email`, keeping its
+  password, sessions, passkeys and API keys. Following a magic link for
+  that address used to mark the account verified and sign the victim
+  into it, so the attacker could read everything the victim then
+  stored. The link now refuses an existing *unverified* account with
+  `401 UNVERIFIED_ACCOUNT_EXISTS` (or a redirect carrying
+  `error=UNVERIFIED_ACCOUNT_EXISTS`) and leaves it unverified, the same
+  rule social sign-in already applied. New addresses and verified
+  accounts sign in as before.
+- **MySQL/MariaDB: string equality is now byte-exact.** The MySQL 8
+  default collation (`utf8mb4_0900_ai_ci`) is accent- and
+  case-insensitive, so a lookup for an attacker-owned look-alike such as
+  `alice@gmäil.com` returned `alice@gmail.com`'s row, and a magic link
+  sent to the attacker signed them in as Alice. `sqlstore` now adds a
+  `CAST(... AS BINARY)` comparison to every MySQL string `=`, `<>` and
+  `IN` clause (the plain comparison is kept, so indexes are still used).
+  This applies to existing tables without a migration. PostgreSQL,
+  SQLite, Mongo and the memory adapter already compared exactly.
+- `FindUserByEmail` and `FindSessionByToken` now reject a row whose
+  stored value is not exactly what was asked for, so a custom adapter
+  with a folding collation cannot reopen the same hole.
+- The storage conformance suite gains `StringEqualityIsExact`; custom
+  adapters must pass it.
+
+### Changed
+- `magiclink`: a refused verification with an `errorCallbackURL` now
+  appends `error=<CODE>` to it, as the `callbackURL` path already did.
+- MySQL: rows whose stored email is not lower-case (written by an older
+  version or by admin `update-user`) are no longer found by email
+  lookups, matching the other backends. Normalize them with
+  ``UPDATE `user` SET email = LOWER(TRIM(email));``.
+
 ## [0.3.0] - 2026-09-10
 
 The passkey and SSO release, plus the fixes from a full security review
